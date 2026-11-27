@@ -33,6 +33,41 @@ class FeedResolutionError(RuntimeError):
     """A safe failure message; cookies and page content are never included."""
 
 
+_FEED_API_PROBE_JS = r"""
+(()=>{
+  const modules = window.__ov_feed_require?.m || {};
+  for (const [key, module] of Object.entries(modules)) {
+    const source = String(module);
+    const legacy = source.includes('C$:') && source.includes('hP:');
+    const current = source.includes('J2S') && source.includes('t2f') &&
+      source.includes('SVb') && source.includes('dYR');
+    if (legacy || current) {
+      window.__ov_feed_api = window.__ov_feed_require(key);
+      window.__ov_feed_api_kind = legacy ? 'legacy' : 'current';
+      return {key, kind: window.__ov_feed_api_kind};
+    }
+  }
+  return null;
+})()
+"""
+
+
+_FEED_SYNC_JS = r"""
+(async()=>{
+  const api = window.__ov_feed_api;
+  if (!api) return false;
+  if (window.__ov_feed_api_kind === 'legacy') {
+    const page = await api.C$({filter: 9, count: 100});
+    return Array.isArray(page?.previews);
+  }
+  return Boolean(
+    typeof api.Ez === 'function' && typeof api.Rj === 'function' &&
+    typeof api.lr === 'function' && typeof api.hP === 'function'
+  );
+})()
+"""
+
+
 def _normal_name(value: str) -> str:
     return re.sub(r"\s+", "", value or "").casefold()
 
@@ -298,30 +333,17 @@ class FeishuBrowserSession:
             "(()=>{window.webpackChunkLarkletMessenger.push([['__ov_feed_probe__'],{}, "
             "function(r){window.__ov_feed_require=r}]);return true})()",
         )
-        module_ready = False
+        api_ready = None
         while time.monotonic() < deadline:
             try:
-                module_ready = bool(
-                    _evaluate(
-                        self._cdp,
-                        "Boolean(window.__ov_feed_require && window.__ov_feed_require.m && "
-                        "window.__ov_feed_require.m[700426])",
-                    )
-                )
+                api_ready = _evaluate(self._cdp, _FEED_API_PROBE_JS)
             except FeedResolutionError:
-                module_ready = False
-            if module_ready:
+                api_ready = None
+            if api_ready:
                 break
             time.sleep(0.25)
-        if not module_ready:
-            raise FeedResolutionError("web messenger feed module did not load")
-        # The first C$ call triggers the messenger feed sync.  Do it during
-        # background warmup so the first real ticket does not pay this cost. A
-        # newly loaded messenger can expose the module before its UI stores are
-        # initialized; C$ then throws while reading an undefined module. Keep
-        # the page active and retry until the same call used by resolve() works
-        # before freezing it. Otherwise the cached browser stays permanently
-        # half-initialized for the lifetime of the bot process.
+        if not api_ready:
+            raise FeedResolutionError("web messenger feed API did not load")
         self._wait_for_feed_sync(deadline)
         self._started = True
         self._freeze()
@@ -329,16 +351,15 @@ class FeishuBrowserSession:
     def _wait_for_feed_sync(self, deadline: float):
         while time.monotonic() < deadline:
             try:
-                previews = _evaluate(
-                    self._cdp,
-                    "window.__ov_feed_require(700426).C$({filter:9,count:100})"
-                    ".then(x=>x.previews||[])",
-                    await_promise=True,
+                api = _evaluate(self._cdp, _FEED_API_PROBE_JS)
+                ready = (
+                    _evaluate(self._cdp, _FEED_SYNC_JS, await_promise=True)
+                    if api else None
                 )
             except FeedResolutionError:
-                previews = None
-            if isinstance(previews, list):
-                return previews
+                ready = None
+            if ready:
+                return ready
             time.sleep(0.25)
         raise FeedResolutionError("web messenger feed sync did not become ready")
 
@@ -379,52 +400,84 @@ class FeishuBrowserSession:
         if not expected:
             raise FeedResolutionError("chat has no usable name for feed resolution")
 
-        # Try the Helpdesk filter first; most tickets are found there and
-        # there is no reason to query the inbox/message views as well.
-        for filter_id in (9, 1, 13):
-            page = _evaluate(
-                self._cdp,
-                f"window.__ov_feed_require(700426).C$({{filter:{filter_id},count:100}})"
-                ".then(x=>x.previews||[])",
-                await_promise=True,
-            )
-            if not isinstance(page, list):
-                continue
-            matches = []
-            for preview in page:
-                if not isinstance(preview, dict):
-                    continue
-                feed_id = str(preview.get("feedId") or "")
-                chat = preview.get("chatData") or {}
-                if feed_id and _normal_name(str(chat.get("name") or "")) in expected:
-                    matches.append(preview)
-            if not matches:
-                continue
-            candidate_ids = [str(preview.get("feedId") or "") for preview in matches]
-            validated = _evaluate(
-                self._cdp,
-                "window.__ov_feed_require(700426).hP({"
-                f"feedIds:{json.dumps(candidate_ids)},syncDataStrategy:2"
-                "}).then(x=>Object.keys(x.entityPreviews||{}))",
-                await_promise=True,
-            )
-            if not isinstance(validated, list):
-                continue
-            valid_ids = set(validated)
-            matches = [preview for preview in matches if str(preview.get("feedId")) in valid_ids]
-            if not matches:
-                continue
-            matches.sort(
-                key=lambda preview: (
-                    int((preview.get("chatData") or {}).get("rankTime") or 0),
-                    int(preview.get("updateTime") or 0),
-                ),
-                reverse=True,
-            )
-            feed_id = str(matches[0].get("feedId") or "")
-            if feed_id:
-                self._freeze()
-                return feed_id
+        names = json.dumps(sorted(expected), ensure_ascii=False)
+        script = f"""
+        (async()=>{{
+          const api = window.__ov_feed_api;
+          if (!api) return '';
+          const expected = new Set({names});
+          const normalize = (value) => String(value || '').replace(/\\s+/g, '').toLowerCase();
+          const previews = [];
+          const seen = new Set();
+          const add = (preview) => {{
+            if (!preview || typeof preview !== 'object') return;
+            const id = String(preview.feedId || '');
+            if (id && !seen.has(id)) {{
+              seen.add(id);
+              previews.push(preview);
+            }}
+          }};
+          if (window.__ov_feed_api_kind === 'legacy') {{
+            for (const filter of [9, 1, 13]) {{
+              try {{
+                const page = await api.C$({{filter, count: 100}});
+                for (const preview of page?.previews || []) add(preview);
+              }} catch (_) {{}}
+            }}
+          }} else {{
+            let folders = ['13', '18'];
+            try {{
+              const settings = await api.Ez();
+              const folderSettings = settings?.feedFolderSettings || {{}};
+              folders = [...new Set([
+                ...folders,
+                ...(folderSettings.usedFolderIds || []),
+                ...(folderSettings.allFolderIds || []),
+              ].map(String))];
+            }} catch (_) {{}}
+            for (const folderId of folders) {{
+              try {{
+                const subscription = await api.Rj({{
+                  subscriptionKey: {{folderKey: {{folderId, version: ''}}}},
+                }});
+                const value = subscription?.subValue || {{}};
+                const page = await api.lr({{
+                  feedCursor: value.cursor || {{}},
+                  feedFolderId: folderId,
+                  count: 100,
+                  subscriptionVersion: value.folderKey?.version || '',
+                }});
+                for (const preview of page?.feedEntity?.previews || page?.previews || []) {{
+                  add(preview);
+                }}
+                if (previews.some((preview) => expected.has(
+                  normalize(preview.chatData?.name || '')
+                ))) break;
+              }} catch (_) {{}}
+            }}
+          }}
+          let matches = previews.filter((preview) => {{
+            const feedId = String(preview.feedId || '');
+            return feedId && expected.has(normalize(preview.chatData?.name || ''));
+          }});
+          if (!matches.length) return '';
+          const validated = await api.hP({{
+            feedIds: matches.map((preview) => String(preview.feedId)),
+            syncDataStrategy: 2,
+          }});
+          const validIds = new Set(Object.keys(validated?.entityPreviews || {{}}));
+          matches = matches.filter((preview) => validIds.has(String(preview.feedId)));
+          matches.sort((left, right) => {{
+            const rank = Number(right.chatData?.rankTime || 0) - Number(left.chatData?.rankTime || 0);
+            return rank || Number(right.updateTime || 0) - Number(left.updateTime || 0);
+          }});
+          return String(matches[0]?.feedId || '');
+        }})()
+        """
+        feed_id = _evaluate(self._cdp, script, await_promise=True)
+        if isinstance(feed_id, str) and feed_id:
+            self._freeze()
+            return feed_id
         self._freeze()
         raise FeedResolutionError("Helpdesk feed was not found in the web messenger")
 

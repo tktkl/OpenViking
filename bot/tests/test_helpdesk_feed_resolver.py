@@ -101,8 +101,10 @@ def test_feed_sync_waits_for_messenger_stores_before_freezing(monkeypatch):
     )
 
     assert session._wait_for_feed_sync(time.monotonic() + 2) == [{"feedId": "42"}]
-    assert len(attempts) == 3
-    assert all(call["await_promise"] is True for call in attempts)
+    # The probe runs first, then the synchronous/API readiness check runs with
+    # promise awaiting only after the API module has been discovered.
+    assert len(attempts) == 4
+    assert sum(call.get("await_promise") is True for call in attempts) == 1
 
 
 @pytest.mark.asyncio

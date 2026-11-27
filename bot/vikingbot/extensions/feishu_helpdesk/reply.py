@@ -168,6 +168,7 @@ class FeishuWebGatewaySender:
     def __init__(self, settings, bot_config):
         self.settings = settings
         self.bot_config = bot_config
+        self.api = None
         self._http_client = None
         self._cookie_cache = None
         self._cookie_cached_at = 0.0
@@ -189,6 +190,7 @@ class FeishuWebGatewaySender:
         return not ids or actor in ids
 
     def bind_helpdesk(self, api, cache_path=None):
+        self.api = api
         selected = _value(self.settings, "feed_cache_path", "") or cache_path
         self.resolver.bind(
             api=api,
@@ -292,17 +294,31 @@ class FeishuWebGatewaySender:
     async def _feed_id(self, chat_id: str, cookies) -> str:
         if not chat_id.startswith("oc_"):
             return chat_id
-        try:
-            return await self.resolver.resolve(chat_id, cookies=cookies)
-        except FeedResolutionError as error:
-            raise LarkCLIError(str(error), retryable=True) from error
+        return await self.resolver.resolve(chat_id, cookies=cookies)
+
+    async def _send_as_user_via_cli(self, chat_id, text, idempotency_key, *, before_call):
+        api = self.api
+        cli = getattr(api, "cli", None) if api is not None else None
+        if cli is None or not hasattr(cli, "send_text"):
+            raise LarkCLIError("feishu user message fallback is unavailable", rejected=True)
+        return await cli.send_text(
+            chat_id, text, idempotency_key, before_call=before_call
+        )
 
     async def send_text(self, chat_id, text, idempotency_key, *, before_call):
         cookies = await self._auth_cookies()
         actor = self.settings.actor_open_id
         if not actor:
             raise LarkCLIError("feishu web actor is not configured", rejected=True)
-        feed_id = await self._feed_id(chat_id, cookies)
+        try:
+            feed_id = await self._feed_id(chat_id, cookies)
+        except FeedResolutionError:
+            # Feishu frequently changes its internal Web module ids. Fall back
+            # to the official user-token API, which accepts oc_chat_id directly
+            # and preserves the configured Thunder.Wu sender identity.
+            return await self._send_as_user_via_cli(
+                chat_id, text, idempotency_key, before_call=before_call
+            )
         timeout = await before_call(actor)
         client_id = hashlib.sha256(idempotency_key.encode()).hexdigest()[:10]
         cookie_header = self._cookie_header(cookies)
@@ -352,8 +368,10 @@ class FeishuWebGatewaySender:
                 # rejected packet is safe to retry because it was not accepted.
                 try:
                     feed_id = await self.resolver.resolve(chat_id, cookies=cookies, force=True)
-                except FeedResolutionError as error:
-                    raise LarkCLIError(str(error), retryable=True) from error
+                except FeedResolutionError:
+                    return await self._send_as_user_via_cli(
+                        chat_id, text, idempotency_key, before_call=before_call
+                    )
                 continue
             raise LarkCLIError(
                 "feishu gateway rejected message",

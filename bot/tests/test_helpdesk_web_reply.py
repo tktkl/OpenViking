@@ -7,6 +7,7 @@ import httpx
 import pytest
 
 from vikingbot.extensions.feishu_helpdesk.cli import LarkCLIError
+from vikingbot.extensions.feishu_helpdesk.feed_resolver import FeedResolutionError
 from vikingbot.extensions.feishu_helpdesk.reply import (
     FeishuWebGatewaySender,
     build_gateway_body,
@@ -75,11 +76,21 @@ async def test_web_sender_uses_raw_cookie_gateway_and_cached_feed_id(monkeypatch
 
 
 @pytest.mark.asyncio
-async def test_web_sender_requires_a_cached_feed_id(monkeypatch):
+async def test_web_sender_falls_back_to_user_api_when_feed_id_is_missing():
     sender = FeishuWebGatewaySender(settings(feed_ids={}), None)
     sender._auth_cookies = AsyncMock(return_value=[{"name": "session", "value": "x", "domain": ".feishu.cn"}])
-    with pytest.raises(LarkCLIError, match="feed id"):
-        await sender.send_text("oc_missing", "hello", "key", before_call=AsyncMock(return_value=10))
+    cli = SimpleNamespace(send_text=AsyncMock(return_value={
+        "message_id": "om_fallback", "create_time": "1795422000000",
+    }))
+    sender.bind_helpdesk(SimpleNamespace(cli=cli))
+    before = AsyncMock(return_value=10)
+    receipt = await sender.send_text(
+        "oc_missing", "hello", "key", before_call=before
+    )
+    cli.send_text.assert_awaited_once_with(
+        "oc_missing", "hello", "key", before_call=before
+    )
+    assert receipt["message_id"] == "om_fallback"
 
 
 @pytest.mark.asyncio
@@ -110,6 +121,38 @@ async def test_web_sender_refreshes_stale_cached_feed_after_400(monkeypatch):
     assert sender.resolver.resolve.await_count == 2
     assert sender.resolver.resolve.await_args.kwargs["force"] is True
     assert receipt["message_id"] == "7704209428689505542"
+
+
+@pytest.mark.asyncio
+async def test_web_sender_falls_back_to_user_api_when_refresh_fails(monkeypatch):
+    real_client = httpx.AsyncClient
+
+    def handler(request):
+        return httpx.Response(400, content=b"bad packet")
+
+    monkeypatch.setattr(
+        "vikingbot.extensions.feishu_helpdesk.reply.httpx.AsyncClient",
+        lambda **kwargs: real_client(transport=httpx.MockTransport(handler), **kwargs),
+    )
+    sender = FeishuWebGatewaySender(settings(auto_resolve_feed_id=True), None)
+    sender._auth_cookies = AsyncMock(
+        return_value=[{"name": "session", "value": "session-value", "domain": ".feishu.cn"}]
+    )
+    sender.resolver.resolve = AsyncMock(
+        side_effect=[FeedResolutionError("feed API changed"), FeedResolutionError("still unavailable")]
+    )
+    cli = SimpleNamespace(send_text=AsyncMock(return_value={
+        "message_id": "om_fallback", "create_time": "1795422000000",
+    }))
+    sender.bind_helpdesk(SimpleNamespace(cli=cli))
+    before = AsyncMock(return_value=20)
+    receipt = await sender.send_text(
+        "oc_chat", "hello", "stable-key", before_call=before
+    )
+    cli.send_text.assert_awaited_once_with(
+        "oc_chat", "hello", "stable-key", before_call=before
+    )
+    assert receipt["message_id"] == "om_fallback"
 
 
 def test_gateway_receipt_parser_uses_internal_receipt_fields():
