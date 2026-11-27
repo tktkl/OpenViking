@@ -14,6 +14,11 @@ async def test_system_prompt_contains_execution_discipline(tmp_path):
 
     assert TASK_EXECUTION_GUIDANCE in prompt
     assert "retrieve it before asking" in prompt
+    assert "诊断类任务必须先获取一手证据" in prompt
+    assert "不得先下结论再寻找支持该结论的证据" in prompt
+    assert "明确区分事实、假设和结论" in prompt
+    assert "不能仅凭文案推断字段、调用方、请求内容或代码路径" in prompt
+    assert "用户只要求分析或定位时，不主动给出修改方案" in prompt
 
 
 @pytest.mark.asyncio
