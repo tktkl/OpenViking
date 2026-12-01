@@ -1,24 +1,20 @@
 import pytest
 
-from vikingbot.agent.context import ContextBuilder, TASK_EXECUTION_GUIDANCE
+from vikingbot.agent.context import ContextBuilder
 from vikingbot.config.schema import SessionKey
 
 
 @pytest.mark.asyncio
-async def test_system_prompt_contains_execution_discipline(tmp_path):
+async def test_system_prompt_does_not_include_custom_execution_discipline(tmp_path):
     builder = ContextBuilder(tmp_path)
     prompt = await builder.build_system_prompt(
         SessionKey(type="feishu", channel_id="cli", chat_id="oc"),
         ov_tools_enable=False,
     )
 
-    assert TASK_EXECUTION_GUIDANCE in prompt
-    assert "retrieve it before asking" in prompt
-    assert "诊断类任务必须先获取一手证据" in prompt
-    assert "不得先下结论再寻找支持该结论的证据" in prompt
-    assert "明确区分事实、假设和结论" in prompt
-    assert "不能仅凭文案推断字段、调用方、请求内容或代码路径" in prompt
-    assert "用户只要求分析或定位时，不主动给出修改方案" in prompt
+    assert "## Execution discipline" not in prompt
+    assert "诊断类任务必须先获取一手证据" not in prompt
+    assert "用户只要求分析或定位时，不主动给出修改方案" not in prompt
 
 
 @pytest.mark.asyncio

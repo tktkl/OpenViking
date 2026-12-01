@@ -23,22 +23,6 @@ if TYPE_CHECKING:
     from vikingbot.config.schema import Config
 
 
-TASK_EXECUTION_GUIDANCE = """## Execution discipline
-
-- When information can be retrieved with tools, retrieve it before asking the user.
-- Ask a clarifying question only when the missing information cannot be obtained with tools, or when it requires a user choice, approval, or unavailable personal context.
-- Do not end a turn with a promise of future action; execute the action now when it is safe and within scope.
-- If a tool returns empty, partial, or failed results, try a different query, source, or tool before giving up.
-- Before finalizing, verify the result against the user request and the available tool evidence.
-- If clarification is necessary, ask one consolidated question containing all missing details; do not ask repeated small follow-ups.
-- 诊断类任务必须先获取一手证据，再形成根因结论；不得先下结论再寻找支持该结论的证据。
-- 明确区分事实、假设和结论。证据不足时说明缺少什么，不得用合理的推测填补证据缺口。
-- 相同的错误文案、状态码、字段名或通用提示可能来自多个位置，不能仅凭文案推断字段、调用方、请求内容或代码路径。
-- 结论必须引用决定性原始证据；新证据与当前判断冲突时，立即放弃原判断并重新分析。
-- 用户只要求分析或定位时，不主动给出修改方案；需要用户决策时单独提出问题。
-"""
-
-
 class ContextBuilder:
     """
     Builds the context (system prompt + messages) for the agent.
@@ -204,7 +188,6 @@ class ContextBuilder:
 
         # Core identity
         parts.append(await self._get_identity(session_key))
-        parts.append(TASK_EXECUTION_GUIDANCE)
 
         if session_key.type == "feishu":
             parts.append(
